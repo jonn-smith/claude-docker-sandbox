@@ -85,3 +85,63 @@ container is untested. Desktop-on-laptop needs `jumpHost` through the VM.
 
 Estimate: Dockerfile + entrypoint ~30 lines, launcher daemon mode ~80,
 start_script branch ~20, recipe scripts ~80, `orca.yaml`. Plus rebuild.
+
+## Env migration backlog (survey 2026-11-02, nothing migrated)
+
+**Target format** (commit `6b67260`, `envs/env.example.sh`, `scripts/split_env.sh`,
+`persistent-states/README.md`): one env per workspace; `CLAUDE_SANDBOX_INSTANCE`
+= workspace basename; exactly one active
+`CLAUDE_SANDBOX_PROJECTS_DIR="${__ENV_SCRIPT_DIR}/workspace/${CLAUDE_SANDBOX_INSTANCE}"`;
+`persistent-states/<INSTANCE>` 1:1; template block order with `####` separators;
+`CLAUDE_NOTIFY_FROM=CSB_${HOSTNAME}_${CLAUDE_SANDBOX_INSTANCE}`. Field-level sync
+is already clean: `scripts/sync_env_template.py` dry-run reports every file up
+to date. Note `${__ENV_SCRIPT_DIR}` resolves to `/juffowup2/claude_projects` on
+the host, so the absolute `/juffowup2/claude_projects/workspace/<x>` paths below
+are the same dirs as `workspace/<x>`, not an external disk.
+
+| Tier | Env | Instance | Active workspace | Sessions | What is off |
+|---|---|---|---|---|---|
+| 0 done | `env.NOMADIC.sh` | NOMADIC | workspace/NOMADIC | 1 | nothing |
+| 0 done | `env.mad4hatter_wdl.sh` | mad4hatter_wdl | workspace/mad4hatter_wdl | 1 | nothing |
+| 1 cosmetic | `env.DISK_CLEANUP.sh` | DISK_CLEANUP | workspace/DISK_CLEANUP | 1 | literal path, old block order, literal NOTIFY_FROM; keep `CLAUDE_SANDBOX_RO_MOUNTS` |
+| 1 cosmetic | `env.GATK_MAIN_WORKSPACE.sh` | GATK_MAIN_WORKSPACE | workspace/GATK_MAIN_WORKSPACE | 2 | same |
+| 1 cosmetic | `env.SenegalMalariaPaper.sh` | SenegalMalariaPaper | workspace/SenegalMalariaPaper | 1 | same |
+| 1 cosmetic | `env.malaria_reports.sh` | malaria_reports | workspace/malaria_reports | 1 | same; keep `CLAUDE_JOURNAL_AUDIT*` |
+| 1 cosmetic | `env.malaria_somatic.sh` | malaria_somatic | workspace/malaria_somatic | 1 | same; keep `CLAUDE_SANDBOX_RO_MOUNTS` |
+| 1 cosmetic | `env.software_usage_tracking.sh` | software_usage_tracking | workspace/software_usage_tracking | 1 | same |
+| 1 cosmetic | `env.GATK.sh` | GATK | workspace/GATK (absolute form) | 2 | same, plus `HEADROOM`/`FISS_MCP`/`FISS_MCP_ALLOW_WRITES` exported twice (lines 21,55,56 and 145-147, same values) |
+| 1 rename file | `env.fiss_mcp.sh` | fiss-mcp | workspace/fiss-mcp | 2 | filename says `fiss_mcp`, instance says `fiss-mcp`; `start_sandbox.sh` derives the area from the filename and prints `claude-sandbox-fiss_mcp` attach/stop hints that do not match the real container. Rename to `env.fiss-mcp.sh`. |
+| 2 decide name | `env.HVP.sh` | HVP | workspace/human_virome_project | 1 | instance and dir disagree. Rename instance to `human_virome_project` (move `persistent-states/HVP`) or rename the dir. |
+| 3 collision | `env.juffo_backups.sh` | **main** | /juffowupML | shares main's | reuses instance `main`: same state dir and container name as `env.main.sh`, cannot run concurrently, its sessions are mixed into `persistent-states/main`. Needs its own instance name; workspace is outside `workspace/`. |
+| 4 pool split | `env.B.sh` | B | workspace/long-read-pipelines | 2 current | 10 stacked `PROJECTS_DIR` lines (last wins). `scripts/split_env.sh B` dry-run. |
+| 4 pool split | `env.WHB.sh` | WHB | workspace/niare_reproduced | 8 current | 14 stacked lines. `scripts/split_env.sh WHB`. |
+| 4 pool split | `env.main.sh` | main | repo root itself | 17 current | 7 stacked lines, active target is this checkout (`claude-sandbox-dev` sessions). Also hosts juffo_backups. `scripts/split_env.sh main`. |
+
+`split_env.sh` writes one env per path the pool ever pointed at and never
+touches sessions. Session moves out of `persistent-states/{B,WHB,main}` are
+manual; attribution is already drafted in `SESSION_ARCHIVE/CLASSIFIED.md`
+(unattributed rows: 2 WHB, 1 GATK, 2 shared).
+
+**Shared-layout session pool.** `claude-sandbox-shared/.claude/projects/-workspace/`
+holds 170 jsonl files, 44 MB, from before the per-instance `projects/` overlay
+(commit `c21e7ab`). Bound to no instance; 13 classified in `CLASSIFIED.md`, the
+rest are mostly agent shards and sidecars. Decide: leave for `find_session.sh`,
+archive, or distribute into `persistent-states/<instance>/.claude/projects/`.
+
+**Workspace dirs with no dedicated env (24).** All reachable only through pool
+history, so a pool split creates most of them automatically:
+GATK_EXPLORE, GenomicsDB, LXH2, ProtBindScreen, TESTING_AREA,
+annual_evaluation_drafter, bwa-mem2-gpu, chr9_deletions, citi_training,
+dimensional_stack_visualization, dotfiles, egpu_setup, gCNV_Calling,
+gambia-joint-call, homomorphic_encryption, lr_malaria, meal-plans-and-shopping,
+pybirdbuddy, riker_vs_picard, server_dashboard, terra_backups, terra_pf7_pf8,
+terra_sr_malaria_validation, werner_herzbot. Never referenced by any env:
+TESTING_AREA, dotfiles.
+
+**Leftovers, not migration.** Ten `envs/*.sh.bak` from the 2026-09-04 sync run;
+stray `workspace/.claude/settings.local.json` (2026-04-23);
+`SAVED_SNAPSHOTS/homomorphic_encryption` (2026-04-26).
+
+**Order suggestion.** DISK_CLEANUP first (user's pick, tier 1, one session),
+then the rest of tier 1 in one pass, fiss-mcp rename, HVP decision,
+juffo_backups un-collide, then pools B, WHB, main last.
