@@ -505,6 +505,14 @@ Helpers under `scripts/` for finding, resuming, and reorganizing sessions and en
 - **`scripts/migrate_env_layout.sh [--go]`** — one-shot migration of the old root-level layout (`env.<NAME>.sh`, `claude-sandbox-persistent-state-<INSTANCE>/`) to the current `envs/` + `persistent-states/` layout. Dry-run by default; merges on collision rather than stranding sessions.
 - **`scripts/split_env.sh <pool> [--go]`** — break a "pool" env that stacks many workspaces (multiple `CLAUDE_SANDBOX_PROJECTS_DIR` lines) into one `envs/env.<workspace>.sh` per workspace. Dry-run by default; never touches sessions.
 - **`scripts/sync_env_template.py [--go]`** — back-fill fields (and their comments) from `envs/env.example.sh` into every other `envs/env.*.sh` that's missing them, at the matching position. Existing values are never modified; writes `.bak` backups. Run it after adding a new field to the template.
+- **`scripts/activity_digest.py [--since 1d|7d|30d] [--mail TO] [--backup DIR]`** — one report over every instance's sessions for a time window: per session, the prompts asked (truncated), prompt/reply/tool-call counts, last reply; idle instances listed. Mechanical, no LLM. `--mail` sends through host postfix (`127.0.0.1:25`, from `setup_host.sh`); `--dry-run` prints the message instead. `--backup DIR` also writes `DIR/<instance>/<session>.md` with every prompt and text reply of each session touched in the window (tool calls as one-line markers); `--since 3650d --backup DIR --no-digest` backfills everything. Cron example (host, repo at `/path/to/checkout`):
+
+  ```cron
+  MAILTO=you@example.com
+  0  7 * * *  cd /path/to/checkout && /usr/bin/python3 scripts/activity_digest.py --since 1d  --mail "$MAILTO" --backup SESSION_BACKUPS
+  10 7 * * 1  cd /path/to/checkout && /usr/bin/python3 scripts/activity_digest.py --since 7d  --mail "$MAILTO"
+  20 7 1 * *  cd /path/to/checkout && /usr/bin/python3 scripts/activity_digest.py --since 30d --mail "$MAILTO"
+  ```
 
 All are dry-run/read-only by default where they mutate anything (`--go` to apply); none push to any remote.
 

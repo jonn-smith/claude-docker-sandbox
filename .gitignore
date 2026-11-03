@@ -109,3 +109,6 @@ envs/*.bak
 # Research journal is local audit state, not source. Stays on disk, out of git.
 JOURNAL.md
 JOURNAL/
+
+# Per-session markdown transcripts written by scripts/activity_digest.py --backup
+SESSION_BACKUPS/
