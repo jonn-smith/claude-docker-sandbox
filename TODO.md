@@ -145,3 +145,43 @@ stray `workspace/.claude/settings.local.json` (2026-04-23);
 **Order suggestion.** DISK_CLEANUP first (user's pick, tier 1, one session),
 then the rest of tier 1 in one pass, fiss-mcp rename, HVP decision,
 juffo_backups un-collide, then pools B, WHB, main last.
+
+### Pinned 2026-11-20 — housekeeping paused mid-WHB-split
+
+State on disk: `envs/env.chr9_deletions.sh` + `persistent-states/chr9_deletions/`
+exist (session `0b0caa40` moved, memory dir empty). WHB still holds
+`b3df111c` (niare_reproduced), `d7bba19b` (terra_sr_malaria_validation), five
+test pings, `bridge-pointer.json`, and the memory dir for five projects.
+`scripts/activity_digest.py` is committed but the crontab is not installed on
+the host and no `SESSION_BACKUPS/` exists yet.
+
+Resume with (host, repo root):
+
+```bash
+W=persistent-states/WHB/.claude/projects/-workspace
+
+scripts/split_env.sh WHB --only niare_reproduced --go
+T=persistent-states/niare_reproduced/.claude/projects/-workspace; mkdir -p "$T/memory"
+mv "$W"/b3df111c-5481-4bea-9522-b852712814d5{.jsonl,} "$T/"
+
+scripts/split_env.sh WHB --only terra_sr_malaria_validation --go
+T=persistent-states/terra_sr_malaria_validation/.claude/projects/-workspace; mkdir -p "$T/memory"
+mv "$W"/d7bba19b-a03d-4afa-b1a5-54b846e9be43{.jsonl,} "$T/"
+
+GENERIC="feedback_acks.md feedback_email.md feedback_no_email_on_slides.md user_name.md"
+for inst in chr9_deletions niare_reproduced terra_sr_malaria_validation; do
+  M=persistent-states/$inst/.claude/projects/-workspace/memory; mkdir -p "$M"
+  for f in $GENERIC; do cp -n "$W/memory/$f" "$M/"; done
+done
+cp -n "$W/memory/project_chr9_gdv1_genotyping.md" persistent-states/chr9_deletions/.claude/projects/-workspace/memory/
+for inst in chr9_deletions niare_reproduced terra_sr_malaria_validation; do
+  M=persistent-states/$inst/.claude/projects/-workspace/memory
+  ( cd "$M" && for f in *.md; do [ "$f" = MEMORY.md ] || grep -F "($f)" "$OLDPWD/$W/memory/MEMORY.md"; done ) > "$M/MEMORY.md"
+done
+```
+
+Remaining WHB memory owners, copy when their envs exist: fidock files →
+lr_malaria (likely); gatk_perf / genomicsdb_perf / genomicsdb_bench →
+GenomicsDB; riker_vs_picard → riker_vs_picard. Then retire `env.WHB.sh`.
+After WHB: install the digest crontab (README) and run the daily line once by
+hand; then pools B and main (main's repo-root entry needs a hand-made env).
