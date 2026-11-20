@@ -64,7 +64,7 @@ if [ ! -f "$CONF" ]; then
 #                scripts/install_session_cron.sh).
 #
 # Examples:
-# juffowup   jonn@juffowup.example.org
+# bigbox     user@bigbox.example.org
 # gpubox     gpubox-alias                 /opt/claude-sandbox
 # laptop     local                        /Users/jonn/src/claude-sandbox
 TEMPLATE
