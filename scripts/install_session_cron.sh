@@ -8,6 +8,14 @@
 #   scripts/install_session_cron.sh --uninstall
 #   scripts/install_session_cron.sh --status   # is it installed, and did the last run work
 #
+# It also publishes a POINTER FILE at a fixed path:
+#     ~/.config/claude-sandbox/host.json
+# holding this checkout's absolute root, host id and db path. Every host keeps
+# its checkout somewhere different, so the aggregator cannot hard-code paths and
+# a hand-maintained path map on the aggregator would drift silently. Instead each
+# host states where it lives, at one predictable location, and the puller reads
+# that over ssh. Re-running after moving the checkout re-points it.
+#
 # Runs on the HOST (cron and the session state dirs live there), on Linux and
 # macOS alike. Called by setup_host.sh on first setup; safe to re-run by hand
 # after pulling a newer checkout.
@@ -44,9 +52,35 @@ case "${1:-}" in
   *)           echo "unknown flag: $1" >&2; exit 2 ;;
 esac
 
-command -v crontab >/dev/null || { echo "install_session_cron.sh: no crontab on this host" >&2; exit 1; }
 PY="$(command -v python3 || true)"
 [ -n "$PY" ] || { echo "install_session_cron.sh: python3 not found" >&2; exit 1; }
+
+# --- pointer file -----------------------------------------------------------
+# Written on install and uninstall-independent: the aggregator needs to find
+# this checkout even if cron was never set up.
+POINTER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/claude-sandbox"
+POINTER="$POINTER_DIR/host.json"
+write_pointer() {
+    local host_id; host_id="$(hostname -f 2>/dev/null || hostname)"
+    mkdir -p "$POINTER_DIR"
+    cat > "$POINTER" <<JSON
+{
+  "host": "${host_id%%.*}",
+  "fqdn": "$host_id",
+  "root": "$ROOT",
+  "db": "$ROOT/SESSION_DB/sessions.db",
+  "snapshot_cmd": "cd $ROOT && $PY scripts/sessions_db.py snapshot --out",
+  "written_at": "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+}
+JSON
+    echo "pointer: $POINTER -> $ROOT"
+}
+
+command -v crontab >/dev/null || {
+    write_pointer
+    echo "install_session_cron.sh: no crontab on this host — pointer written, jobs NOT scheduled" >&2
+    exit 1
+}
 
 # Current crontab minus any block we previously installed. `crontab -l` exits
 # non-zero when the user has no crontab yet, which is not an error here.
@@ -57,6 +91,7 @@ stripped="$(printf '%s\n' "$current" | awk -v b="$BEGIN" -v e="$END" '
 stripped="$(printf '%s\n' "$stripped" | sed -e '/./,$!d' | awk 'BEGIN{n=0} {l[n++]=$0} END{while (n>0 && l[n-1]=="") n--; for(i=0;i<n;i++) print l[i]}')"
 
 if [ "$MODE" = status ]; then
+  [ -f "$POINTER" ] && { echo "pointer: $POINTER"; sed 's/^/  /' "$POINTER"; } || echo "pointer: MISSING ($POINTER)"
   if printf '%s\n' "$current" | grep -qF "$BEGIN"; then
     echo "installed:"
     printf '%s\n' "$current" | awk -v b="$BEGIN" -v e="$END" '$0==b{p=1} p{print "  " $0} $0==e{p=0}'
@@ -97,6 +132,7 @@ if [ "$MODE" = dry ]; then
 fi
 
 mkdir -p "$LOG_DIR"
+write_pointer
 printf '%s\n' "$new" | crontab -
 echo "installed session-tracking cron for $ROOT:"
 printf '%s\n' "$block" | sed 's/^/  /'

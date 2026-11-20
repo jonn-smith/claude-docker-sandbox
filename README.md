@@ -522,6 +522,17 @@ Helpers under `scripts/` for finding, resuming, and reorganizing sessions and en
 
 - **`scripts/install_session_cron.sh [--dry-run|--status|--uninstall]`** — install or refresh this host's session-tracking cron: hourly `sessions_db.py ingest`, daily `snapshot`. Idempotent — the jobs live in a marked block that is rewritten in place, so re-running never duplicates them and other crontab entries are untouched. Called automatically by `setup_host.sh`; re-run by hand after pulling a newer checkout. Hourly cadence is what keeps account attribution tight: a `/login` is only resolvable from state written after it.
 
+- **`scripts/pull_sessions.sh [--only NAME] [--dry-run] [--no-merge|--merge-only]`** — aggregator side. For each host in `SESSION_DB/hosts.conf` (a commented template is written on first run): take a snapshot **on that host** (`sqlite3` backup, safe against the live WAL db), stream it back over `ssh -C cat`, verify it (`integrity_check` + schema version), then merge everything into `SESSION_DB/all.db`. Manual — run it when you want fresh data.
+
+  Config is `<name> <ssh-target> [remote-root]`, one per line; `local` as the target skips ssh. **Checkout paths differ per host**, so `remote-root` is optional: when omitted the host is asked where it lives, by reading `~/.config/claude-sandbox/host.json`, which `install_session_cron.sh` writes on every host it sets up. Give an explicit third column for hosts that never ran the installer or hold several checkouts.
+
+  Failure is per host, never fatal: an unreachable host, a missing pointer, a bad root, a corrupt transfer are each reported in the closing summary while every other host still pulls and merges. A failed pull keeps that host's previous copy rather than destroying it, and the merge still includes it. Exit status is non-zero if any host failed. A host removed from the config stops contributing to the merge.
+
+  ```bash
+  scripts/pull_sessions.sh --dry-run      # resolve roots, transfer nothing
+  scripts/pull_sessions.sh                # pull all, merge into SESSION_DB/all.db
+  ```
+
 - **`scripts/activity_digest.py [--since 1d|7d|30d] [--mail TO] [--backup DIR]`** — one report over every instance's sessions for a time window: per session, the prompts asked (truncated), prompt/reply/tool-call counts, last reply; idle instances listed. Mechanical, no LLM. `--mail` sends through host postfix (`127.0.0.1:25`, from `setup_host.sh`); `--dry-run` prints the message instead. `--backup DIR` also writes `DIR/<instance>/<session>.md` with every prompt and text reply of each session touched in the window (tool calls as one-line markers); `--since 3650d --backup DIR --no-digest` backfills everything. Cron example (host, repo at `/path/to/checkout`):
 
   ```cron
