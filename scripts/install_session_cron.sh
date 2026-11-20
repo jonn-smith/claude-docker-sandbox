@@ -22,8 +22,16 @@
 #
 # What it schedules (all times are the host's local timezone, which is what
 # cron uses):
-#   every hour at :07   sessions_db.py ingest   — refresh SESSION_DB/sessions.db
-#   daily at 03:17      sessions_db.py snapshot — consistent copy for transport
+#   every hour at :07   sessions_db.py ingest        — refresh SESSION_DB/sessions.db
+#   every hour at :12   summarize_sessions hourly    — what is active right now
+#   daily at 06:05      summarize_sessions daily     — per-session work over 24h
+#   Mondays at 06:20    summarize_sessions weekly    — per-instance roll-up over 7d
+#   daily at 03:17      sessions_db.py snapshot      — consistent copy for transport
+#
+# Reports land in SESSION_SUMMARIES/YYYYMMDD_HHMMSS_<kind>.md (UTC, so they sort
+# oldest to newest) and are also written into the db's `summaries` table. They
+# are mechanical; no model is called. On a machine that has pulled other hosts
+# (SESSION_DB/all.db present) the reports cover every host automatically.
 #
 # Hourly matters for account attribution, not just freshness: a `/login`
 # records the time of a switch but never the new account, and the new identity
@@ -119,6 +127,11 @@ fi
 block="$BEGIN
 # Hourly: refresh this host's session database (incremental, ~1s warm).
 7 * * * * cd $ROOT && $PY scripts/sessions_db.py ingest >> $LOG 2>&1
+# Hourly, just after the ingest: what is active right now.
+12 * * * * cd $ROOT && $PY scripts/summarize_sessions.py hourly >> $LOG 2>&1
+# Daily and weekly reports of the work done.
+5 6 * * * cd $ROOT && $PY scripts/summarize_sessions.py daily >> $LOG 2>&1
+20 6 * * 1 cd $ROOT && $PY scripts/summarize_sessions.py weekly >> $LOG 2>&1
 # Daily: consistent snapshot of the live db, for syncing to the aggregator.
 17 3 * * * cd $ROOT && $PY scripts/sessions_db.py snapshot --out $ROOT/SESSION_DB/sessions.snapshot.db >> $LOG 2>&1
 $END"

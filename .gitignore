@@ -115,3 +115,6 @@ SESSION_BACKUPS/
 
 # Per-host SQLite session store built by scripts/sessions_db.py
 SESSION_DB/
+
+# Mechanical session reports from scripts/summarize_sessions.py
+SESSION_SUMMARIES/
