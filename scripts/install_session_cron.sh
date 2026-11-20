@@ -7,6 +7,7 @@
 #   scripts/install_session_cron.sh --dry-run  # print the crontab that WOULD be installed
 #   scripts/install_session_cron.sh --uninstall
 #   scripts/install_session_cron.sh --status   # is it installed, and did the last run work
+#   scripts/install_session_cron.sh --run-now  # run every scheduled job once, in order
 #
 # It also publishes a POINTER FILE at a fixed path:
 #     ~/.config/claude-sandbox/host.json
@@ -55,6 +56,7 @@ case "${1:-}" in
   --dry-run)   MODE=dry ;;
   --uninstall) MODE=uninstall ;;
   --status)    MODE=status ;;
+  --run-now)   MODE=run-now ;;
   -h|--help)   sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   "")          ;;
   *)           echo "unknown flag: $1" >&2; exit 2 ;;
@@ -84,11 +86,50 @@ JSON
     echo "pointer: $POINTER -> $ROOT"
 }
 
-command -v crontab >/dev/null || {
-    write_pointer
-    echo "install_session_cron.sh: no crontab on this host — pointer written, jobs NOT scheduled" >&2
-    exit 1
+# --run-now only executes the jobs, so it does not need cron at all.
+if ! command -v crontab >/dev/null; then
+    [ "$MODE" = run-now ] || {
+        write_pointer
+        echo "install_session_cron.sh: no crontab on this host — pointer written, jobs NOT scheduled" >&2
+        exit 1
+    }
+fi
+
+# The job list, in dependency order: the ingest must land before anything reads
+# the db. One definition feeds both the crontab block and --run-now, so a manual
+# seed can never drift from what cron actually does.
+JOBS=(
+  "7 * * * *|Hourly: refresh this host's session database (incremental, ~1s warm).|cd $ROOT && $PY scripts/sessions_db.py ingest"
+  "12 * * * *|Hourly, just after the ingest: what is active right now.|cd $ROOT && $PY scripts/summarize_sessions.py hourly"
+  "5 6 * * *|Daily report of the work done.|cd $ROOT && $PY scripts/summarize_sessions.py daily"
+  "20 6 * * 1|Weekly report of the work done.|cd $ROOT && $PY scripts/summarize_sessions.py weekly"
+  "17 3 * * *|Daily: consistent snapshot of the live db, for syncing to the aggregator.|cd $ROOT && $PY scripts/sessions_db.py snapshot --out $ROOT/SESSION_DB/sessions.snapshot.db"
+)
+
+build_block() {
+  printf '%s\n' "$BEGIN"
+  local j sched note cmd
+  for j in "${JOBS[@]}"; do
+    IFS='|' read -r sched note cmd <<< "$j"
+    printf '# %s\n%s %s >> %s 2>&1\n' "$note" "$sched" "$cmd" "$LOG"
+  done
+  printf '%s\n' "$END"
 }
+
+if [ "$MODE" = run-now ]; then
+  mkdir -p "$LOG_DIR"
+  echo "running every scheduled job once, in order (output also appended to $LOG)"
+  rc=0
+  for j in "${JOBS[@]}"; do
+    IFS='|' read -r _sched _note cmd <<< "$j"
+    echo
+    echo "--- ${cmd#cd $ROOT && }"
+    if bash -c "$cmd" 2>&1 | tee -a "$LOG"; then :; else rc=1; echo "   (failed)"; fi
+  done
+  echo
+  echo "done. reports in $ROOT/SESSION_SUMMARIES/, db at $ROOT/SESSION_DB/sessions.db"
+  exit $rc
+fi
 
 # Current crontab minus any block we previously installed. `crontab -l` exits
 # non-zero when the user has no crontab yet, which is not an error here.
@@ -124,18 +165,7 @@ if [ "$MODE" = uninstall ]; then
   exit 0
 fi
 
-block="$BEGIN
-# Hourly: refresh this host's session database (incremental, ~1s warm).
-7 * * * * cd $ROOT && $PY scripts/sessions_db.py ingest >> $LOG 2>&1
-# Hourly, just after the ingest: what is active right now.
-12 * * * * cd $ROOT && $PY scripts/summarize_sessions.py hourly >> $LOG 2>&1
-# Daily and weekly reports of the work done.
-5 6 * * * cd $ROOT && $PY scripts/summarize_sessions.py daily >> $LOG 2>&1
-20 6 * * 1 cd $ROOT && $PY scripts/summarize_sessions.py weekly >> $LOG 2>&1
-# Daily: consistent snapshot of the live db, for syncing to the aggregator.
-17 3 * * * cd $ROOT && $PY scripts/sessions_db.py snapshot --out $ROOT/SESSION_DB/sessions.snapshot.db >> $LOG 2>&1
-$END"
-
+block="$(build_block)"
 new="$(printf '%s\n%s\n' "$stripped" "$block" | sed -e '/./,$!d')"
 
 if [ "$MODE" = dry ]; then

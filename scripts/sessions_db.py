@@ -455,6 +455,27 @@ def ingest(args):
     root = os.path.abspath(args.root)
     host, now = args.host, now_iso()
     conn = open_db(args.db)
+    # A db belongs to exactly one host. Ingesting into it under a different id
+    # silently duplicates every session (it is keyed by host), which is easy to do
+    # by accident: running inside a container stamps the CONTAINER's hostname, not
+    # the machine's. Pin the id on first ingest and refuse to budge after.
+    owner = conn.execute("SELECT value FROM meta WHERE key='host_id'").fetchone()
+    if owner is None:
+        conn.execute("INSERT INTO meta VALUES ('host_id', ?)", (host,))
+        conn.commit()
+    elif owner[0] != host and not args.force_host:
+        conn.close()
+        sys.exit(f"{args.db} already holds host '{owner[0]}', refusing to ingest as '{host}' "
+                 f"(that would duplicate every session).\n"
+                 f"  Run this on the host itself, or pass --host {owner[0]}, "
+                 f"or --force-host to change the id on purpose.")
+    elif owner[0] != host:
+        print(f"--force-host: re-stamping {args.db} from '{owner[0]}' to '{host}'", file=sys.stderr)
+        for t in ("turns", "sessions", "instances", "instance_logins", "login_events",
+                  "ingest_state", "summaries", "hosts"):
+            conn.execute(f"UPDATE OR REPLACE {t} SET host=? WHERE host=?", (host, owner[0]))
+        conn.execute("UPDATE meta SET value=? WHERE key='host_id'", (host,))
+        conn.commit()
     conn.execute("INSERT INTO hosts VALUES (?,?,?) ON CONFLICT(host) DO UPDATE SET last_seen=excluded.last_seen",
                  (host, now, now))
     envs = env_files(root)
@@ -620,6 +641,8 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("ingest", help="load/refresh this host's sessions into the db")
     p.add_argument("--host", default=socket.gethostname().split(".")[0])
+    p.add_argument("--force-host", action="store_true",
+                   help="re-stamp a db that was built under a different host id")
     p.set_defaults(fn=ingest)
     p = sub.add_parser("stats", help="summarize db contents")
     p.set_defaults(fn=stats)
