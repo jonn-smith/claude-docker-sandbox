@@ -264,5 +264,15 @@ echo
 echo
 echo
 echo
+# --- session tracking -------------------------------------------------------
+# Install the hourly session-database cron. Idempotent: the installer rewrites
+# its own marked block, so re-running setup never duplicates the jobs.
+SESSION_CRON="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/install_session_cron.sh"
+if [[ -x "$SESSION_CRON" ]]; then
+    echo
+    echo "Installing session-tracking cron (hourly session DB refresh)..."
+    "$SESSION_CRON" || echo "  (skipped: $? — install later with scripts/install_session_cron.sh)"
+fi
+
 echo "YOU MUST LOG OUT AND LOG BACK IN FOR DOCKER GROUP SETTINGS TO PROPAGATE CORRECTLY"
 

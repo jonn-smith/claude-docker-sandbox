@@ -17,20 +17,35 @@
 #   instances        (host, instance) → workspace dir, env file
 #   instance_logins  (host, instance, account_key) first/last seen  — "which account where"
 #   sessions         (host, session_id) → instance, title, cwd, branch, model, span, counts, cost
+#   login_events     (host, instance, session_id, ts, kind, email) — the login timeline
 #   turns            (host, session_id, uuid) → ts, role, text, tools, model, backend,
-#                    account_key, token usage. One row per human prompt / assistant text reply.
+#                    account_key, account_source, token usage. One row per human prompt /
+#                    assistant text reply.
 #   turns_fts        FTS5 over turns.text
 #   summaries        (host, kind, period_start) → text   — filled by the summary jobs, not here
-#   ingest_state     (host, path) → size, mtime, offset — makes re-runs incremental
+#   ingest_state     (host, session_id) → path, size, mtime, offset, head_sha — makes
+#                    re-runs incremental AND recognizes a session file that MOVED
 #
 # Ingest reads the same sources as activity_digest.py and reuses its parsers.
 # A session jsonl is append-only while live, so a grown file is parsed from
 # the previous offset; a file that shrank or was rewritten is reloaded whole.
 #
-# Per-turn account attribution: backend comes from the message id
-# (msg_vrtx_ = Vertex, msg_bdrk_ = Bedrock, else Anthropic/claude.ai); the
-# account is the instance's login at INGEST time. Hourly ingest keeps that
-# honest going forward; a backfill stamps old turns with today's login.
+# Per-turn account attribution. Backend is exact, from the message id
+# (msg_vrtx_ = Vertex, msg_bdrk_ = Bedrock, else Anthropic/claude.ai).
+# The ACCOUNT comes from a timeline of login_events, because the login can
+# change at any prompt:
+#   session_start  a `session_context` attachment carrying userEmail. Exact.
+#                  Written at session start AND on resume (CLI >= 2.1.272).
+#   login_ok       a `/login` whose stdout said "Login successful". Gives the
+#                  TIME of a switch but never the new email — that only shows
+#                  up at the next session_start.
+#   profile        <state>/.claude.json oauthAccount + profileFetchedAt: the
+#                  instance's current account, as of that fetch.
+# A turn takes the latest event at or before its timestamp, preferring events
+# from its OWN session; `account_source` records which rung was used, so a
+# query can keep only exact attribution. All session-scoped evidence lives
+# inside the transcript, so it travels with the file when a shared session is
+# split out into its own instance, and ingest re-resolves every run.
 #
 # ponytail: one file, no ORM, no migrations table beyond a version check.
 import argparse
@@ -47,7 +62,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from activity_digest import is_noise_prompt, text_blocks, tool_uses, ts  # noqa: E402
 
 ROOT_DEFAULT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 UTC = dt.timezone.utc
 
 SCHEMA = """
@@ -75,7 +90,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS turns (
   host TEXT NOT NULL, session_id TEXT NOT NULL, uuid TEXT NOT NULL, parent_uuid TEXT,
   ts TEXT NOT NULL, role TEXT NOT NULL, text TEXT, tools TEXT, model TEXT, msg_id TEXT,
-  backend TEXT, account_key TEXT,
+  backend TEXT, account_key TEXT, account_source TEXT,
   input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_create_tokens INTEGER,
   PRIMARY KEY (host, session_id, uuid));
 CREATE INDEX IF NOT EXISTS turns_ts ON turns (ts);
@@ -84,9 +99,17 @@ CREATE INDEX IF NOT EXISTS sessions_last ON sessions (last_ts);
 CREATE TABLE IF NOT EXISTS summaries (
   host TEXT NOT NULL, kind TEXT NOT NULL, period_start TEXT NOT NULL, period_end TEXT,
   generated_at TEXT, model TEXT, text TEXT, PRIMARY KEY (host, kind, period_start));
+CREATE TABLE IF NOT EXISTS login_events (
+  host TEXT NOT NULL, instance TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', ts TEXT NOT NULL,
+  kind TEXT NOT NULL, email TEXT, uuid TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (host, session_id, ts, kind, uuid));
+CREATE INDEX IF NOT EXISTS login_ts ON login_events (host, instance, ts);
+-- Keyed by session_id, not path: a session file that MOVES between state dirs
+-- (shared -> per-instance during a split) is the same row, so it is neither
+-- re-parsed from scratch nor duplicated. head_sha detects a rewrite in place.
 CREATE TABLE IF NOT EXISTS ingest_state (
-  host TEXT NOT NULL, path TEXT NOT NULL, session_id TEXT, size INTEGER, mtime REAL, offset INTEGER,
-  last_msg_id TEXT, PRIMARY KEY (host, path));
+  host TEXT NOT NULL, session_id TEXT NOT NULL, path TEXT, size INTEGER, mtime REAL, offset INTEGER,
+  last_msg_id TEXT, head_sha TEXT, PRIMARY KEY (host, session_id));
 """
 FTS = """
 CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
@@ -100,6 +123,7 @@ CREATE TRIGGER IF NOT EXISTS turns_au AFTER UPDATE ON turns BEGIN
   INSERT INTO turns_fts(rowid, text) VALUES (new.rowid, new.text); END;
 """
 TABLES_MERGE_REPLACE = ["hosts", "accounts", "instances", "instance_logins", "sessions", "summaries", "ingest_state"]
+TABLES_MERGE_INSERT = ["login_events"]
 TABLES_MERGE_IGNORE = ["turns"]
 
 
@@ -120,7 +144,8 @@ def open_db(path):
     if v is None:
         conn.execute("INSERT INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
     elif int(v[0]) != SCHEMA_VERSION:
-        sys.exit(f"{path}: schema version {v[0]} != {SCHEMA_VERSION}")
+        sys.exit(f"{path}: schema version {v[0]} != {SCHEMA_VERSION}. "
+                 f"The db is a derived artifact — delete it and re-run ingest.")
     return conn
 
 
@@ -137,14 +162,45 @@ def state_dirs(root):
             yield os.path.basename(d), d
 
 
-def session_files(state_dir):
-    """(path, kind, parent_session_id). Top-level <uuid>.jsonl plus <uuid>/subagents/*.jsonl."""
-    proj = os.path.join(state_dir, ".claude", "projects")
-    for f in sorted(glob.glob(os.path.join(proj, "*", "*.jsonl"))):
-        yield f, "session", None
-    for f in sorted(glob.glob(os.path.join(proj, "*", "*", "subagents", "*.jsonl"))):
-        parent = os.path.basename(os.path.dirname(os.path.dirname(f)))
-        yield f, "subagent", parent
+def _rank(c):
+    """Winner order for two copies of one session id: a real instance beats `shared`,
+    then more bytes, then newer."""
+    return (c["instance"] != "shared", c["size"], c["mtime"])
+
+
+def session_files(root):
+    """One record per session id across the whole checkout, deduped.
+
+    The same session_id can exist in two places at once — the pre-overlay shared
+    layout keeps a stale copy of sessions that now live in a per-instance dir, and a
+    split leaves a copy behind until it is removed. Pick ONE winner per id (a
+    per-instance dir beats `shared`, then the larger file, then the newer mtime) so a
+    stale copy can never overwrite the live one's instance or truncate its turns."""
+    best = {}
+    for instance, state_dir in state_dirs(root):
+        proj = os.path.join(state_dir, ".claude", "projects")
+        found = [(f, "session", None) for f in glob.glob(os.path.join(proj, "*", "*.jsonl"))]
+        found += [(f, "subagent", os.path.basename(os.path.dirname(os.path.dirname(f))))
+                  for f in glob.glob(os.path.join(proj, "*", "*", "subagents", "*.jsonl"))]
+        for path, kind, parent in found:
+            sid = os.path.splitext(os.path.basename(path))[0]
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            cand = dict(session_id=sid, path=path, kind=kind, parent=parent, instance=instance,
+                        size=st.st_size, mtime=st.st_mtime)
+            cur = best.get(sid)
+            if cur is None or _rank(cand) > _rank(cur):
+                best[sid] = cand
+    return sorted(best.values(), key=lambda c: c["path"])
+
+
+def head_sha(path, n=65536):
+    """Fingerprint of the file head: survives appends, changes on a rewrite."""
+    import hashlib
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read(n)).hexdigest()
 
 
 def env_files(root):
@@ -179,8 +235,11 @@ def oauth_account(state_dir):
     email = oa.get("emailAddress")
     if not email:
         return None
+    fetched = oa.get("profileFetchedAt")
+    fetched_at = (dt.datetime.fromtimestamp(fetched / 1000, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                  if isinstance(fetched, (int, float)) else None)
     return {
-        "account_key": f"claude_ai:{email}", "kind": "claude_ai", "email": email,
+        "account_key": f"claude_ai:{email}", "kind": "claude_ai", "email": email, "fetched_at": fetched_at,
         "display_name": oa.get("fullName") or oa.get("displayName"),
         "org_name": oa.get("organizationName"), "org_type": oa.get("organizationType"),
         "rate_limit_tier": oa.get("organizationRateLimitTier"), "billing_type": oa.get("billingType"),
@@ -212,6 +271,7 @@ def backend_of(msg_id):
 
 # ---------------------------------------------------------------- ingest
 def upsert_account(conn, acct, now):
+    acct = {k: v for k, v in acct.items() if k != "fetched_at"}
     conn.execute(
         """INSERT INTO accounts (account_key, kind, email, display_name, org_name, org_type,
              rate_limit_tier, billing_type, first_seen, last_seen)
@@ -224,12 +284,15 @@ def upsert_account(conn, acct, now):
         {**acct, "now": now})
 
 
+EMAIL_RE = re.compile(r"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})")
+
+
 def parse_session(path, offset, meta, allow_sidechain=False, last_mid=None):
     """Parse records from byte offset. Returns (turns, meta, new_offset, last_mid). meta
     accumulates title/cost/etc across incremental runs. One API reply is written as several
     records (thinking / tool_use / text), each repeating the same `usage`; tokens are kept on
     the first record of each message id only, and last_mid carries that across runs."""
-    turns = []
+    turns, logins = [], []
     with open(path, "rb") as fh:
         fh.seek(offset)
         while True:
@@ -245,6 +308,13 @@ def parse_session(path, offset, meta, allow_sidechain=False, last_mid=None):
             except ValueError:
                 continue
             typ = rec.get("type")
+            if typ == "attachment":
+                # session_context carries the signed-in email at session start AND on resume.
+                ue = ((rec.get("attachment") or {}).get("context") or {}).get("userEmail")
+                m = EMAIL_RE.search(ue) if ue else None
+                if m and rec.get("timestamp"):
+                    logins.append(("session_start", rec["timestamp"][:19] + "Z", m.group(1), rec.get("uuid")))
+                continue
             if typ == "custom-title":
                 meta["title"] = rec.get("customTitle") or meta.get("title")
             elif typ == "ai-title":
@@ -255,6 +325,14 @@ def parse_session(path, offset, meta, allow_sidechain=False, last_mid=None):
                 meta["lines_removed"] = rec.get("totalLinesRemoved")
             if typ not in ("user", "assistant"):
                 continue
+            # A `/login` reports only that a switch happened, never to whom. Require a bare
+            # command-stdout record: tool output that merely QUOTES this string (a grep of the
+            # transcripts, say) arrives as a toolUseResult record and must not count.
+            if typ == "user" and rec.get("toolUseResult") is None and rec.get("timestamp"):
+                raw = (rec.get("message") or {}).get("content")
+                head = raw.lstrip()[:400] if isinstance(raw, str) else ""
+                if head.startswith("<local-command-stdout>") and "Login successful" in head:
+                    logins.append(("login_ok", rec["timestamp"][:19] + "Z", None, rec.get("uuid")))
             if (rec.get("isSidechain") and not allow_sidechain) or rec.get("isMeta") or rec.get("isCompactSummary"):
                 continue
             when = ts(rec)
@@ -288,97 +366,189 @@ def parse_session(path, offset, meta, allow_sidechain=False, last_mid=None):
                                   cache_read_tokens=u.get("cache_read_input_tokens"),
                                   cache_create_tokens=u.get("cache_creation_input_tokens")))
         new_offset = fh.tell()
-    return turns, meta, new_offset, last_mid
+    return turns, meta, new_offset, last_mid, logins
+
+
+def iso_sec(t):
+    """Seconds since epoch for an ISO-8601 Z timestamp (sortable suffixes tolerated)."""
+    return dt.datetime.strptime(t[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=UTC).timestamp()
+
+
+def resolve_accounts(conn, host, vertex_key):
+    """Stamp every turn with the account that was signed in when it happened.
+
+    The login lives in the instance's state dir (one `.claude.json` / one credential
+    file per instance), so the timeline is per instance and every session of that
+    instance contributes evidence to it. `account_source` records which rung answered:
+
+      message_id            assistant turn served by Vertex/Bedrock — exact, from the message id
+      session_start         a session_context email at or before the turn, from this session — exact
+      instance_timeline     same, but the email was observed in a sibling session of the instance
+      login_switch          a /login before the turn, and the next observed email is reachable
+                            with no further switch in between — inferred
+      instance_backfill     no evidence before the turn, but the first evidence after it is
+                            reachable with no switch in between — inferred
+      unknown_before_switch evidence exists, but a /login sits between it and the turn, so the
+                            identity is genuinely ambiguous — account_key left NULL
+      NULL                  no evidence at all for this instance
+
+    Nothing is propagated across a `/login`: a switch is a hard wall, because the CLI
+    records that an account changed but never says to what.
+    """
+    ev = conn.execute("SELECT instance, session_id, ts, kind, email FROM login_events "
+                      "WHERE host=? ORDER BY ts", (host,)).fetchall()
+    timeline = {}
+    for inst, sid, t, kind, email in ev:
+        timeline.setdefault(inst, []).append([t, kind, email, sid])
+    # The CLI fetches the profile 1-2 s BEFORE it prints "Login successful", so a `profile`
+    # sitting just before a `login_ok` describes the account that login produced. Move it
+    # after, or the switch would wall off its own result and strand everything as unknown.
+    for seq in timeline.values():
+        logins = [e[0] for e in seq if e[1] == "login_ok"]
+        for e in seq:
+            if e[1] != "profile":
+                continue
+            near = [t for t in logins if 0 <= (iso_sec(t) - iso_sec(e[0])) <= 300]
+            if near:
+                e[0] = max(near) + ".1"
+        seq.sort(key=lambda e: e[0])
+
+    def forward(seq, after):
+        """First observed email strictly after `after`, provided no /login intervenes."""
+        for t, kind, email, _sid in seq:  # noqa: B007
+            if t <= after:
+                continue
+            if kind == "login_ok":
+                return None
+            if email:
+                return email, t
+        return None
+
+    updates = []
+    for sid, inst in conn.execute("SELECT session_id, instance FROM sessions WHERE host=?", (host,)).fetchall():
+        seq = timeline.get(inst, [])
+        for uuid, t, role, backend in conn.execute(
+                "SELECT uuid, ts, role, backend FROM turns WHERE host=? AND session_id=? ORDER BY ts", (host, sid)):
+            if role == "assistant" and backend in ("vertex", "bedrock"):
+                updates.append((vertex_key if backend == "vertex" else "bedrock:unknown", "message_id", host, sid, uuid))
+                continue
+            email = src = None
+            prev = next((e for e in reversed(seq) if e[0] <= t), None)
+            if prev and prev[2]:                                   # an observed email, before the turn
+                email = prev[2]
+                src = "session_start" if (prev[1] == "session_start" and prev[3] == sid) else "instance_timeline"
+            else:
+                anchor = prev[0] if prev else t                    # a /login, or nothing yet
+                hit = forward(seq, anchor)
+                if hit:
+                    email, src = hit[0], ("login_switch" if prev else "instance_backfill")
+                elif seq:
+                    src = "unknown_before_switch"
+            updates.append((f"claude_ai:{email}" if email else None, src, host, sid, uuid))
+    conn.executemany("UPDATE turns SET account_key=?, account_source=? WHERE host=? AND session_id=? AND uuid=?",
+                     updates)
+    conn.commit()
+    return len(updates)
 
 
 def ingest(args):
     root = os.path.abspath(args.root)
-    host = args.host
-    now = now_iso()
+    host, now = args.host, now_iso()
     conn = open_db(args.db)
     conn.execute("INSERT INTO hosts VALUES (?,?,?) ON CONFLICT(host) DO UPDATE SET last_seen=excluded.last_seen",
                  (host, now, now))
     envs = env_files(root)
-    vproj = vertex_project(root)
-    vkey = f"vertex:{vproj or 'unknown'}"
+    vkey = f"vertex:{vertex_project(root) or 'unknown'}"
     conn.execute("INSERT OR IGNORE INTO accounts (account_key, kind, first_seen, last_seen) VALUES (?,?,?,?)",
                  (vkey, "vertex", now, now))
-    n_files = n_new_turns = n_touched = 0
+
+    # Instances + their CURRENT login (a `profile` event dated by profileFetchedAt).
     for instance, sdir in state_dirs(root):
         env_file, wdir = envs.get(instance, (None, None))
-        conn.execute(
-            """INSERT INTO instances VALUES (?,?,?,?,?,?)
-               ON CONFLICT(host, instance) DO UPDATE SET workspace_dir=excluded.workspace_dir,
-                 env_file=excluded.env_file, last_seen=excluded.last_seen""",
-            (host, instance, wdir, env_file, now, now))
+        conn.execute("""INSERT INTO instances VALUES (?,?,?,?,?,?)
+                        ON CONFLICT(host, instance) DO UPDATE SET workspace_dir=excluded.workspace_dir,
+                          env_file=excluded.env_file, last_seen=excluded.last_seen""",
+                     (host, instance, wdir, env_file, now, now))
         acct = oauth_account(sdir)
-        akey = None
-        if acct:
-            upsert_account(conn, acct, now)
-            akey = acct["account_key"]
-            conn.execute(
-                """INSERT INTO instance_logins VALUES (?,?,?,?,?)
-                   ON CONFLICT(host, instance, account_key) DO UPDATE SET last_seen=excluded.last_seen""",
-                (host, instance, akey, now, now))
-        for path, kind, parent in session_files(sdir):
-            n_files += 1
-            st = os.stat(path)
-            rel = os.path.relpath(path, root)
-            sid = os.path.splitext(os.path.basename(path))[0]
-            prev = conn.execute("SELECT size, mtime, offset, last_msg_id FROM ingest_state WHERE host=? AND path=?",
-                                (host, rel)).fetchone()
-            if prev and prev[0] == st.st_size and prev[1] == st.st_mtime:
-                continue
-            last_mid = None
-            if prev and st.st_size >= prev[0]:
-                offset, last_mid = prev[2], prev[3]  # grown in place: parse the tail
-                row = conn.execute("SELECT title, ai_title, cwd, git_branch, model, cost_usd, lines_added, lines_removed "
-                                   "FROM sessions WHERE host=? AND session_id=?", (host, sid)).fetchone()
-                meta = dict(zip(["title", "ai_title", "cwd", "git_branch", "model", "cost_usd", "lines_added", "lines_removed"],
-                                row)) if row else {}
-                meta = {k: v for k, v in meta.items() if v is not None}
-            else:
-                offset = 0  # new, shrunk, or rewritten: reload whole
-                conn.execute("DELETE FROM turns WHERE host=? AND session_id=?", (host, sid))
-                meta = {}
-            turns, meta, new_offset, last_mid = parse_session(path, offset, meta, kind == "subagent", last_mid)
-            for t in turns:
-                t.update(host=host, session_id=sid,
-                         account_key=(vkey if t["backend"] == "vertex" else akey) if t["role"] == "assistant" else akey)
-            cur = conn.executemany(
-                """INSERT OR IGNORE INTO turns (host, session_id, uuid, parent_uuid, ts, role, text, tools, model, msg_id,
-                     backend, account_key, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens)
-                   VALUES (:host, :session_id, :uuid, :parent_uuid, :ts, :role, :text, :tools, :model, :msg_id,
-                     :backend, :account_key, :input_tokens, :output_tokens, :cache_read_tokens, :cache_create_tokens)""",
-                turns)
-            n_new_turns += max(cur.rowcount, 0)  # rows actually inserted; ignores and FTS trigger writes excluded
-            n_touched += 1
-            conn.execute(
-                """INSERT INTO sessions (host, session_id, instance, kind, parent_session_id, title, ai_title, cwd,
-                     git_branch, model, cost_usd, lines_added, lines_removed, path, size, mtime, ingested_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                   ON CONFLICT(host, session_id) DO UPDATE SET instance=excluded.instance, title=excluded.title,
-                     ai_title=excluded.ai_title, cwd=excluded.cwd, git_branch=excluded.git_branch, model=excluded.model,
-                     cost_usd=excluded.cost_usd, lines_added=excluded.lines_added, lines_removed=excluded.lines_removed,
-                     path=excluded.path, size=excluded.size, mtime=excluded.mtime, ingested_at=excluded.ingested_at""",
-                (host, sid, instance, kind, parent, meta.get("title"), meta.get("ai_title"), meta.get("cwd"),
-                 meta.get("git_branch"), meta.get("model"), meta.get("cost_usd"), meta.get("lines_added"),
-                 meta.get("lines_removed"), rel, st.st_size, st.st_mtime, now))
-            conn.execute(
-                """UPDATE sessions SET
-                     first_ts=(SELECT MIN(ts) FROM turns WHERE host=? AND session_id=?),
-                     last_ts=(SELECT MAX(ts) FROM turns WHERE host=? AND session_id=?),
-                     n_prompts=(SELECT COUNT(*) FROM turns WHERE host=? AND session_id=? AND role='user'),
-                     n_replies=(SELECT COUNT(*) FROM turns WHERE host=? AND session_id=? AND role='assistant' AND text IS NOT NULL),
-                     n_tools=(SELECT COALESCE(SUM(json_array_length(tools)),0) FROM turns WHERE host=? AND session_id=? AND tools IS NOT NULL)
-                   WHERE host=? AND session_id=?""",
-                (host, sid) * 6)
-            conn.execute("INSERT OR REPLACE INTO ingest_state VALUES (?,?,?,?,?,?,?)",
-                         (host, rel, sid, st.st_size, st.st_mtime, new_offset, last_mid))
-            conn.commit()
-    conn.commit()
+        if not acct:
+            continue
+        upsert_account(conn, acct, now)
+        conn.execute("""INSERT INTO instance_logins VALUES (?,?,?,?,?)
+                        ON CONFLICT(host, instance, account_key) DO UPDATE SET last_seen=excluded.last_seen""",
+                     (host, instance, acct["account_key"], now, now))
+        conn.execute("INSERT OR IGNORE INTO login_events (host, instance, session_id, ts, kind, email, uuid) "
+                     "VALUES (?,?,'',?, 'profile', ?, '')",
+                     (host, instance, acct.get("fetched_at") or now, acct["email"]))
+
+    n_files = n_new = n_touched = n_moved = 0
+    for c in session_files(root):
+        n_files += 1
+        sid, path, rel = c["session_id"], c["path"], os.path.relpath(c["path"], root)
+        prev = conn.execute("SELECT path, size, mtime, offset, last_msg_id, head_sha FROM ingest_state "
+                            "WHERE host=? AND session_id=?", (host, sid)).fetchone()
+        sha = head_sha(path)
+        if prev and prev[1] == c["size"] and prev[5] == sha:
+            if prev[0] != rel:  # same bytes at a new path: a split moved it, just re-point
+                n_moved += 1
+                conn.execute("UPDATE ingest_state SET path=?, mtime=? WHERE host=? AND session_id=?",
+                             (rel, c["mtime"], host, sid))
+                conn.execute("UPDATE sessions SET instance=?, path=?, ingested_at=? WHERE host=? AND session_id=?",
+                             (c["instance"], rel, now, host, sid))
+                conn.execute("UPDATE login_events SET instance=? WHERE host=? AND session_id=?",
+                             (c["instance"], host, sid))
+                conn.commit()
+            continue
+        if prev and prev[5] == sha and c["size"] >= prev[1]:
+            offset, last_mid = prev[3], prev[4]          # appended in place: parse the tail
+            row = conn.execute("SELECT title, ai_title, cwd, git_branch, model, cost_usd, lines_added, lines_removed "
+                               "FROM sessions WHERE host=? AND session_id=?", (host, sid)).fetchone()
+            meta = {k: v for k, v in zip(["title", "ai_title", "cwd", "git_branch", "model", "cost_usd",
+                                          "lines_added", "lines_removed"], row or []) if v is not None}
+        else:
+            offset, last_mid, meta = 0, None, {}          # new, rewritten, or truncated: reload whole
+            conn.execute("DELETE FROM turns WHERE host=? AND session_id=?", (host, sid))
+            conn.execute("DELETE FROM login_events WHERE host=? AND session_id=?", (host, sid))
+        turns, meta, new_offset, last_mid, logins = parse_session(
+            path, offset, meta, c["kind"] == "subagent", last_mid)
+        for t in turns:
+            t.update(host=host, session_id=sid, account_key=None, account_source=None)
+        cur = conn.executemany(
+            """INSERT OR IGNORE INTO turns (host, session_id, uuid, parent_uuid, ts, role, text, tools, model, msg_id,
+                 backend, account_key, account_source, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens)
+               VALUES (:host, :session_id, :uuid, :parent_uuid, :ts, :role, :text, :tools, :model, :msg_id,
+                 :backend, :account_key, :account_source, :input_tokens, :output_tokens, :cache_read_tokens, :cache_create_tokens)""",
+            turns)
+        n_new += max(cur.rowcount, 0)
+        n_touched += 1
+        conn.executemany("INSERT OR IGNORE INTO login_events (host, instance, session_id, ts, kind, email, uuid) "
+                         "VALUES (?,?,?,?,?,?,?)",
+                         [(host, c["instance"], sid, t, k, e, u or "") for k, t, e, u in logins])
+        conn.execute(
+            """INSERT INTO sessions (host, session_id, instance, kind, parent_session_id, title, ai_title, cwd,
+                 git_branch, model, cost_usd, lines_added, lines_removed, path, size, mtime, ingested_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(host, session_id) DO UPDATE SET instance=excluded.instance, title=excluded.title,
+                 ai_title=excluded.ai_title, cwd=excluded.cwd, git_branch=excluded.git_branch, model=excluded.model,
+                 cost_usd=excluded.cost_usd, lines_added=excluded.lines_added, lines_removed=excluded.lines_removed,
+                 path=excluded.path, size=excluded.size, mtime=excluded.mtime, ingested_at=excluded.ingested_at""",
+            (host, sid, c["instance"], c["kind"], c["parent"], meta.get("title"), meta.get("ai_title"), meta.get("cwd"),
+             meta.get("git_branch"), meta.get("model"), meta.get("cost_usd"), meta.get("lines_added"),
+             meta.get("lines_removed"), rel, c["size"], c["mtime"], now))
+        conn.execute(
+            """UPDATE sessions SET
+                 first_ts=(SELECT MIN(ts) FROM turns WHERE host=? AND session_id=?),
+                 last_ts=(SELECT MAX(ts) FROM turns WHERE host=? AND session_id=?),
+                 n_prompts=(SELECT COUNT(*) FROM turns WHERE host=? AND session_id=? AND role='user'),
+                 n_replies=(SELECT COUNT(*) FROM turns WHERE host=? AND session_id=? AND role='assistant' AND text IS NOT NULL),
+                 n_tools=(SELECT COALESCE(SUM(json_array_length(tools)),0) FROM turns WHERE host=? AND session_id=? AND tools IS NOT NULL)
+               WHERE host=? AND session_id=?""", (host, sid) * 6)
+        conn.execute("INSERT OR REPLACE INTO ingest_state VALUES (?,?,?,?,?,?,?,?)",
+                     (host, sid, rel, c["size"], c["mtime"], new_offset, last_mid, sha))
+        conn.commit()
+    n_res = resolve_accounts(conn, host, vkey)
     conn.close()
-    print(f"{host}: {n_files} session files seen, {n_touched} (re)loaded, {n_new_turns} turns added -> {args.db}")
+    print(f"{host}: {n_files} sessions seen, {n_touched} (re)loaded, {n_moved} re-pointed after a move, "
+          f"{n_new} turns added, {n_res} turns attributed -> {args.db}")
 
 
 # ---------------------------------------------------------------- merge / snapshot / stats
@@ -393,7 +563,7 @@ def merge(args):
         before = conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0]
         for t in TABLES_MERGE_REPLACE:
             conn.execute(f"INSERT OR REPLACE INTO main.{t} SELECT * FROM {alias}.{t}")
-        for t in TABLES_MERGE_IGNORE:
+        for t in TABLES_MERGE_IGNORE + TABLES_MERGE_INSERT:
             conn.execute(f"INSERT OR IGNORE INTO main.{t} SELECT * FROM {alias}.{t}")
         conn.commit()
         after = conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0]
