@@ -112,3 +112,6 @@ JOURNAL/
 
 # Per-session markdown transcripts written by scripts/activity_digest.py --backup
 SESSION_BACKUPS/
+
+# Per-host SQLite session store built by scripts/sessions_db.py
+SESSION_DB/
