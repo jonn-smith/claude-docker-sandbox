@@ -83,6 +83,7 @@ run_on() {
 }
 
 declare -a OK_NAMES=() REPORT=()
+declare -A SEEN_IDS=()
 fail() { REPORT+=("FAIL  $1  $2"); echo "  !! $2" >&2; }
 
 for entry in "${HOSTS[@]}"; do
@@ -113,6 +114,16 @@ for entry in "${HOSTS[@]}"; do
     echo "   root (from host pointer): $root"
   else
     echo "   root (from config): $root"
+    pointer="$(run_on "$target" 'cat "${XDG_CONFIG_HOME:-$HOME/.config}/claude-sandbox/host.json" 2>/dev/null' || true)"
+  fi
+
+  # The interpreter: prefer the absolute path the installer recorded. `ssh host cmd`
+  # runs a non-login shell whose PATH often lacks a homebrew/pyenv python3 that the
+  # host itself uses, so bare `python3` is not portable across machines.
+  snap_cmd="$(printf '%s' "$pointer" | sed -n 's/.*"snapshot_cmd"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+  if [ -z "$snap_cmd" ]; then
+    snap_cmd="cd '$root' && python3 scripts/sessions_db.py snapshot --out"
+    echo "   python: bare 'python3' (no pointer; run install_session_cron.sh there for an absolute path)"
   fi
 
   # 2. Snapshot remotely, stream it back, clean up. Keep the previous pull until
@@ -120,10 +131,10 @@ for entry in "${HOSTS[@]}"; do
   out="$PULL_DIR/$name.db"; tmp="$out.incoming"
   if [ "$DRY" = 1 ]; then REPORT+=("DRY   $name  would snapshot $root and fetch to $out"); continue; fi
 
-  remote_tmp="$(run_on "$target" 'mktemp -t sessions.XXXXXX.db' 2>/dev/null || true)"
+  remote_tmp="$(run_on "$target" 'mktemp "${TMPDIR:-/tmp}/sessions.XXXXXX"' 2>/dev/null || true)"
   [ -n "$remote_tmp" ] || { fail "$name" "could not create a temp file on the host (ssh failed? check: ssh $target true)"; continue; }
 
-  if ! run_on "$target" "cd '$root' && python3 scripts/sessions_db.py snapshot --out '$remote_tmp'" >/dev/null 2>"$tmp.err"; then
+  if ! run_on "$target" "$snap_cmd '$remote_tmp'" >/dev/null 2>"$tmp.err"; then
     fail "$name" "remote snapshot failed: $(tr '\n' ' ' < "$tmp.err" | cut -c1-200)"
     run_on "$target" "rm -f '$remote_tmp'" >/dev/null 2>&1 || true
     rm -f "$tmp.err"; continue
@@ -150,6 +161,13 @@ print(f"   schema v{v[0]}, "
       f"hosts={[r[0] for r in db.execute('SELECT host FROM hosts')]}")
 PY
   then fail "$name" "pulled file failed verification, keeping the previous copy"; rm -f "$tmp"; continue; fi
+
+  pulled_id="$(python3 -c "import sqlite3,sys; r=sqlite3.connect(sys.argv[1]).execute(\"select value from meta where key='host_id'\").fetchone(); print(r[0] if r else '')" "$tmp" 2>/dev/null)"
+  if [ -n "$pulled_id" ] && [ -n "${SEEN_IDS[$pulled_id]:-}" ]; then
+    fail "$name" "host id '$pulled_id' was already claimed by '${SEEN_IDS[$pulled_id]}' — two machines report the same hostname, so merging would fuse their sessions. Re-ingest one with --host <unique> --force-host."
+    rm -f "$tmp"; continue
+  fi
+  [ -n "$pulled_id" ] && SEEN_IDS["$pulled_id"]="$name"
 
   mv -f "$tmp" "$out"
   OK_NAMES+=("$name")
